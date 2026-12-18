@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import date
 
@@ -407,6 +408,39 @@ class RedeInstavelTests(unittest.TestCase):
         self.assertIn("instabilidade", out["note"])
         ok = api.Client("k", budget=10, session=self.flaky(1, ok_body={"data": [], "meta": {}}), min_interval=0, sleep=lambda x: None)
         self.assertEqual(ok.get("/games"), ([], {}))
+
+    @staticmethod
+    def sem_json(fail_times, ok_body):
+        """Regressão (17/12/2026): HTTP 200 com corpo que não é JSON ('Expecting value: line 1 column 1')."""
+        import requests
+
+        class Sess:
+            calls = 0
+
+            def get(self, url, params=None, headers=None, timeout=None):
+                self.calls += 1
+                resp = requests.Response()
+                resp.status_code = 200
+                resp._content = b"" if self.calls <= fail_times else json.dumps(ok_body).encode()
+                return resp
+        return Sess()
+
+    def test_resposta_200_sem_json_tenta_de_novo(self):
+        from collector import api
+        s = self.sem_json(2, {"data": [], "meta": {}})
+        self.assertEqual(api.Client("k", budget=5, session=s, min_interval=0, sleep=lambda x: None).get("/games"), ([], {}))
+        self.assertEqual(s.calls, 3)
+        s = self.sem_json(2, {"errors": [], "response": []})
+        self.assertEqual(a.Client("k", budget=5, session=s, min_interval=0, sleep=lambda x: None).get("/games", {}), [])
+        self.assertEqual(s.calls, 3)
+
+    def test_resposta_200_sem_json_persistente_vira_aviso(self):
+        from collector import api, main as m
+        c = api.Client("k", budget=10, session=self.sem_json(99, {}), min_interval=0, sleep=lambda x: None)
+        out = m.run(c, MemoryStore(), {**CFG, "discovery_days_back": 1}, today=date(2026, 11, 15))
+        self.assertIn("instabilidade", out["note"])
+        c = a.Client("k", budget=10, session=self.sem_json(99, {}), min_interval=0, sleep=lambda x: None)
+        self.assertIn("instabilidade", a.run(c, MemoryStore(), CFG, today=date(2026, 11, 15))["note"])
 
 
 class BufferTests(unittest.TestCase):

@@ -63,7 +63,13 @@ class Client:
                 self.sleep(20)
                 continue
             resp.raise_for_status()
-            body = resp.json()
+            try:
+                body = resp.json()
+            except ValueError as e:  # 200 com corpo vazio ou HTML: instabilidade do servidor
+                if attempt < 2:
+                    self.sleep(RETRY_WAIT * (attempt + 1))
+                    continue
+                raise TransientError(f"API-Sports respondeu 200 sem JSON válido: {e}") from e
             errors = body.get("errors")
             if errors:
                 text = " ".join(str(v) for v in (errors.values() if isinstance(errors, dict) else errors))

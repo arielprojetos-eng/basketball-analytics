@@ -38,7 +38,7 @@ class TransientError(Exception):
 
 
 NET_ERRORS = (requests.ConnectionError, requests.Timeout)
-RETRY_WAIT = 15  # segundos entre tentativas depois de queda de conexão ou erro 5xx
+RETRY_WAIT = 15  # segundos entre tentativas depois de queda de conexão, erro 5xx ou resposta sem JSON
 
 
 class Client:
@@ -82,7 +82,13 @@ class Client:
                     continue
                 raise TransientError(f"Basketball API respondeu {resp.status_code}")
             if resp.status_code == 200:
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as e:  # 200 com corpo vazio ou HTML: instabilidade do servidor
+                    if attempt < 2:
+                        self.sleep(RETRY_WAIT * (attempt + 1))
+                        continue
+                    raise TransientError(f"Basketball API respondeu 200 sem JSON válido: {e}") from e
                 return body.get("data"), body.get("meta") or {}
             err = {}
             try:
