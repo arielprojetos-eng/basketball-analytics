@@ -137,6 +137,45 @@ LQ = {"n": 12, "mean": 42.5, "sd": 8.2, "gmean": 40.0, "pooled": 7.8, "scale": 0
 LR = {"n": 12, "mean": 170.0, "sd": 16.0, "gmean": 160.0, "pooled": 15.0, "scale": 0.93}
 
 
+class V3Tests(unittest.TestCase):
+    def test_valores_de_referencia_iguais_ao_js(self):
+        p = M.project_v3(RA, RB, "q2", LQ, LR)
+        self.assertAlmostEqual(p["mean"], 41.40277777777778, places=9)
+        self.assertAlmostEqual(p["sd"], 8.57524776219361, places=9)
+        self.assertAlmostEqual(p["pointsA"], 20.73263888888889, places=9)
+        self.assertEqual((p["nA"], p["nB"]), (3, 2))     # o jogo em tempos informa o jogo inteiro
+        r = M.project_v3(RA, RB, "reg", LR, LR)
+        self.assertAlmostEqual(r["mean"], 165.61111111111111, places=9)
+        self.assertAlmostEqual(r["pointsA"] + r["pointsB"], r["mean"], places=9)
+
+    def test_desvio_das_equipes_entra_inteiro(self):
+        hot = [{"pts": [25, 25, 25, 25], "oppPts": [25, 25, 25, 25]} for _ in range(4000)]   # 200 no jogo
+        L = {"n": 4000, "mean": 160.0, "sd": 15.0, "gmean": 160.0, "pooled": 15.0}
+        Q = {"n": 4000, "mean": 40.0, "sd": 7.5, "gmean": 40.0, "pooled": 7.5}
+        self.assertAlmostEqual(M.project_v3(hot, hot, "reg", L, L)["mean"], 240, delta=0.3)  # +40 de cada lado
+        self.assertAlmostEqual(M.project_v3(hot, [], "reg", L, L)["mean"], 200, delta=0.3)
+        self.assertAlmostEqual(M.project_v3(hot, [], "q1", Q, L)["mean"], 50, delta=0.1)     # mesma proporção
+        self.assertAlmostEqual(M.project_v3([], [], "q1", Q, L)["mean"], 40, places=9)
+
+    def test_jogos_futuros_nao_mudam_avaliacao_passada(self):
+        full, cut = [], []
+        bt.run_backtest_v3(_league_games(28, wild_after=20), trace=full)
+        res = bt.run_backtest_v3(_league_games(20), trace=cut)
+        self.assertTrue(cut)
+        self.assertEqual(full[:len(cut)], cut)
+        self.assertIn(res["gate"]["status"], ("ok", "alerta"))
+
+    def test_vigia_e_faixa_horaria(self):
+        self.assertGreater(bt.paired_t([0.1, 0.12, 0.09, 0.11]), 2)
+        self.assertEqual(bt.paired_t([0.1]), 0.0)
+        st = MemoryStore()
+        for tid, d in _league_games(6).items():
+            st.put_team(tid, d)
+        self.assertIsNotNone(bt.run(st, "2026-11-15", slot=0))
+        self.assertIsNone(bt.run(st, "2026-11-15", slot=0))
+        self.assertIsNotNone(bt.run(st, "2026-11-15", slot=1))
+
+
 class FormatoTests(unittest.TestCase):
     def test_formatos_de_placar(self):
         self.assertEqual(M.shape({"pts": [20, 21, 22, 23], "oppPts": [19, 0, 18, 20]}), "quarters")  # 0 de um lado é real
@@ -294,7 +333,7 @@ class BacktestV2Tests(unittest.TestCase):
             bt.run(st, "2026-11-23")
         finally:
             bt.run_backtest = original
-        self.assertEqual(st.meta["backtest"]["model"], "v2")
+        self.assertEqual(st.meta["backtest"]["model"], "v3")
         self.assertIn("v2", st.meta["priors"])
         self.assertIn("ZeroDivisionError", st.meta["backtest"]["reference"]["error"])
 
@@ -303,7 +342,8 @@ class BacktestV2Tests(unittest.TestCase):
         for tid, d in _league_games(8).items():
             st.put_team(tid, d)
         bt.run(st, "2026-11-15")
-        self.assertEqual(st.meta["backtest"]["model"], "v2")
+        self.assertEqual(st.meta["backtest"]["model"], "v3")
+        self.assertIn("q1", st.meta["priors"]["v2"]["sdScaleV3"])
         self.assertIn("reference", st.meta["backtest"])
         self.assertIn("v2", st.meta["priors"])
         self.assertIn("global", st.meta["priors"])   # campos antigos preservados

@@ -297,12 +297,15 @@ def daily_budget(store, cfg, quota_name, limit_key, run_key, override=None):
     return min(override or cfg.get(run_key, 30), left), used
 
 
-def live_budget(store, acfg, override=None):
+def live_budget(store, acfg, override=None, now_ts=None):
     """Chamadas liberadas para a varredura ao vivo, preservando a reserva das coletas completas."""
-    today = today_utc().isoformat()
+    import time
+    from .apisports import live_left
+    now_ts = time.time() if now_ts is None else now_ts
+    today = datetime.fromtimestamp(now_ts, timezone.utc).date().isoformat()
     quota = store.get_meta("quota_apisports")
     used = quota.get("used", 0) if quota.get("date") == today else 0
-    left = acfg.get("daily_call_limit", 90) - used - acfg.get("live_reserve", 20)
+    left = live_left(quota, acfg, now_ts)
     return max(0, min(override or acfg.get("live_calls_per_run", 2), left)), used
 
 
@@ -321,7 +324,7 @@ def run_live_cli(cfg, max_calls=None, store=None, client_factory=None, now_ts=No
         print(f"ao vivo: intervalo mínimo do plano {cfg['apisports']['plan']} "
               f"({cfg['apisports'].get('live_min_interval_minutes', 30)} min) ainda não passou.")
         return 0
-    budget, used = live_budget(store, cfg["apisports"], max_calls)
+    budget, used = live_budget(store, cfg["apisports"], max_calls, now_ts)
     if budget < 1:
         print(f"ao vivo: sem cota livre (usadas {used}, reserva das coletas completas preservada).")
         return 0
@@ -333,9 +336,9 @@ def run_live_cli(cfg, max_calls=None, store=None, client_factory=None, now_ts=No
     return 0
 
 
-def odds_budget(store, acfg, override=None):
+def odds_budget(store, acfg, override=None, now_ts=None):
     """Chamadas para as odds, preservando a reserva das demais coletas do dia."""
-    today = today_utc().isoformat()
+    today = (datetime.fromtimestamp(now_ts, timezone.utc).date() if now_ts else today_utc()).isoformat()
     quota = store.get_meta("quota_apisports")
     used = quota.get("used", 0) if quota.get("date") == today else 0
     left = acfg.get("daily_call_limit", 90) - used - acfg.get("odds_reserve", 12)
@@ -358,7 +361,7 @@ def run_odds_cli(cfg, max_calls=None, store=None, client_factory=None, now_ts=No
     if refresh_agenda:
         # agenda recém-atualizada: traz a temporada de cada liga, exigida pelo endpoint de odds (1 chamada)
         run_live_cli(cfg, 1, store=store, client_factory=client_factory, now_ts=now_ts, force=True)
-    budget, used = odds_budget(store, cfg["apisports"], max_calls)
+    budget, used = odds_budget(store, cfg["apisports"], max_calls, now_ts)
     if budget < 1:
         print(f"odds: sem cota livre (usadas {used}, reserva das demais coletas preservada).")
         return 0
@@ -370,16 +373,79 @@ def run_odds_cli(cfg, max_calls=None, store=None, client_factory=None, now_ts=No
     return 0
 
 
+FULL_EVERY_H = 6      # intervalo entre coletas completas (com backtest)
+
+
+def full_due(store, now_ts, every_h=FULL_EVERY_H):
+    """Já passou o intervalo desde a última coleta completa?"""
+    last = store.get_meta("status_apisports").get("lastRun")
+    if not last:
+        return True
+    return now_ts - datetime.fromisoformat(last).timestamp() >= every_h * 3600 - 300
+
+
+def next_step(store, cfg, now_ts):
+    """O que o ciclo contínuo deve fazer agora: "full", "live" ou None (esperar)."""
+    from . import apisports
+    if full_due(store, now_ts):
+        return "full"
+    ecfg = apisports.effective(cfg)
+    if apisports.live_due(store, ecfg, now_ts) and apisports.games_running(store.get_meta("agenda"), now_ts):
+        return "live"
+    return None
+
+
+def run_cycle(cfg, minutes, step_seconds=60, store=None, act=None, clock=None, sleep=None):
+    """Ciclo contínuo: fica no ar por "minutes" e decide a cada minuto se é hora de coletar.
+
+    Existe porque o agendador do GitHub descarta a maior parte dos disparos frequentes (em 12/2026
+    chegavam cerca de 9 por dia, com buracos de até 6 horas). Um ciclo longo depende de poucos
+    disparos. Cada coleta roda em processo separado: uma falha não derruba o ciclo.
+    """
+    import subprocess
+    import time
+    store = store or FirestoreStore()
+    clock, sleep = clock or time.time, sleep or time.sleep
+    act = act or (lambda step: subprocess.run(
+        [sys.executable, "-m", "collector.main", "run"] + (["--only", "live"] if step == "live" else []),
+        timeout=1500).returncode)
+    end, done, failures, last_full = clock() + minutes * 60, {"full": 0, "live": 0}, 0, 0
+    while clock() < end:
+        try:
+            step = next_step(store, cfg, clock())
+            if step == "full":
+                # a completa que não conseguiu rodar (cota ou API fora) só é repetida depois de 1 hora
+                step = "full" if clock() - last_full >= 3600 else None
+                last_full = clock() if step else last_full
+            if step:
+                code = act(step)
+                done[step] += 1
+                failures = failures + 1 if code else 0
+        except Exception as e:  # noqa: BLE001 (instabilidade de rede não encerra o ciclo)
+            failures += 1
+            print(f"ciclo: {type(e).__name__}: {e}"[:300], file=sys.stderr, flush=True)
+        if failures >= 5:
+            print("ciclo: cinco falhas seguidas, encerrando para aparecer como erro no GitHub.", file=sys.stderr)
+            return 1
+        # falhou: espera mais antes de insistir, para não gastar a cota
+        sleep(step_seconds * (10 if failures else 1))
+    print("ciclo encerrado:", json.dumps(done))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--max-calls", type=int, default=None)
-    r.add_argument("--only", choices=["basketballapi", "apisports", "backtest", "live", "odds"], default=None)
+    r.add_argument("--only", choices=["basketballapi", "apisports", "backtest", "live", "odds", "cycle"], default=None)
+    r.add_argument("--minutes", type=int, default=340, help="ciclo contínuo: por quanto tempo ficar no ar")
     r.add_argument("--force", action="store_true", help="ao vivo: ignora o intervalo mínimo do plano (usado antes das odds)")
     args = ap.parse_args(argv)
 
     cfg = load_config()
+    if args.only == "cycle":
+        return run_cycle(cfg, args.minutes)
     if args.only == "live":
         return run_live_cli(cfg, args.max_calls, force=args.force)
     if args.only == "odds":
@@ -430,7 +496,7 @@ def main(argv=None):
     if args.only is None:
         try:
             from . import backtest
-            out = backtest.run(store, today_utc().isoformat())
+            out = backtest.run(store, today_utc().isoformat(), slot=datetime.now(timezone.utc).hour // FULL_EVERY_H)
             if out:
                 print("backtest:", out)
         except Exception as e:

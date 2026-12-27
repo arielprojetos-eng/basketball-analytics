@@ -97,11 +97,11 @@ export const demoMeta = (name) => {
   if (name === "agenda") { const a = demoAgenda(); a.liveAt = a.updatedAt; return a; }
   if (name === "priors") return demoPriors();
   if (name === "status_live") return { lastRun: new Date().toISOString(), live: 2, plan: "free" };
-  if (name === "backtest") return { model: "v2", games: 420, updatedAt: "2026-11-15T08:20:00+00:00", calibrationGames: 420,
+  if (name === "backtest") return { model: "v3", games: 420, gate: { vs: "v2", days: 14, games: 300, t: 2.4, tAll: 3.1, status: "ok" }, updatedAt: "2026-11-15T08:20:00+00:00", calibrationGames: 420,
     calibrationCases: 2400, ece: 0.021, calibrationStatus: "calibrado", duplicatesSkipped: 0,
-    params: { k_team: 4, k_comp: 3, k_sd: 40, minCalibGames: 300, liveWeights: { 1: 0.1, 2: 0.2, 3: 0.3 } },
+    params: { k_team: 6, k_comp: 6, k_sd: 40, minCalibGames: 300, liveWeights: { 1: 0.1, 2: 0.2, 3: 0.3 } },
     periods: Object.fromEntries(["q1", "q2", "q3", "q4", "h1", "h2", "reg"].map((k, i) => [k, { n: 120, mae: 5.8 + i * 0.4, maeLiga: 6 + i * 0.45,
-      bias: 0.2, brier: 0.224, brierLiga: 0.231, nOrig: 80, maeOrig: 6.6 + i * 0.4, maeV2Same: 5.9 + i * 0.4, brierOrig: 0.241, brierV2Same: 0.223 }])),
+      bias: 0.2, brier: 0.224, brierV2: 0.226, brierLiga: 0.231, maeV2: 5.9 + i * 0.4, hit: 0.56 + i * 0.008, hitV2: 0.55 + i * 0.008, n60: 30, hit60: 0.66 }])),
     calibration: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8].map((p, i) => ({ lo: p, hi: p + 0.1, n: 100 + 60 * (4 - Math.abs(i - 3.5)), p: p + 0.05, freq: p + 0.05 + (i % 2 ? 0.015 : -0.01) })),
     byComp: [{ name: "Liga Demo A", n: 70, mae: 5.8, maeLiga: 6.1 }, { name: "Copa Demo B", n: 50, mae: 6.2, maeLiga: 6.3 }],
     reference: { games: 40, ece: 0.064, calibrationStatus: "descalibrado" } };

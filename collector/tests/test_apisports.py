@@ -191,6 +191,8 @@ class AoVivoTests(unittest.TestCase):
         rnd = random.Random(3)
         for plan, lo, hi in (("free", 40, 48), ("pro", 140, 144)):
             cfg = a.effective({**raw, "apisports": {**raw["apisports"], "plan": plan}})
+            # modo de intervalo fixo (sem repartir a cota), usado se live_adaptive for desligado
+            cfg["apisports"].update(live_adaptive=False, live_min_interval_minutes={"free": 30, "pro": 10}[plan])
             st, runs = MemoryStore(), 0
             for i in range(144):   # um dia, disparo a cada 10 min com até 4 min de atraso
                 now = NOON + i * 600 + rnd.randint(0, 240)
@@ -206,8 +208,8 @@ class AoVivoTests(unittest.TestCase):
         free = a.effective(raw)["apisports"]
         self.assertEqual(free["plan"], "free")
         self.assertLessEqual(free["daily_call_limit"], 100)
-        # free: 48 varreduras/dia (até 2 chamadas) cabem com a reserva das coletas completas
-        self.assertLessEqual(48 * 1 + 12 + free["live_reserve"], free["daily_call_limit"] + 10)
+        # free: a reserva cobre as 4 coletas completas (ontem, hoje e amanhã: 3 chamadas cada)
+        self.assertGreaterEqual(free["live_reserve"], 4 * (free["days_ahead"] + 2))
         pro = a.effective({**raw, "apisports": {**raw["apisports"], "plan": "pro"}})["apisports"]
         self.assertGreater(pro["daily_call_limit"], 1000)
         self.assertLess(pro["live_min_interval_minutes"], free["live_min_interval_minutes"])
@@ -222,11 +224,97 @@ class AoVivoTests(unittest.TestCase):
     def test_cli_preserva_reserva_das_coletas(self):
         from collector import main as m
         st = MemoryStore()
-        st.set_meta("quota_apisports", {"date": m.today_utc().isoformat(), "used": 75})
+        st.set_meta("quota_apisports", {"date": "2026-11-15", "used": 83})
         calls = []
         rc = m.run_live_cli(m.load_config(), store=st, client_factory=lambda b: calls.append(b), now_ts=NOON)
         self.assertEqual(rc, 0)
-        self.assertEqual(calls, [])   # 90 - 75 - reserva 20 < 1: não chama a API
+        self.assertEqual(calls, [])   # meio-dia UTC: 90 - 83 - 7 (duas completas por vir) < 1
+
+
+class CicloTests(unittest.TestCase):
+    """Coleta contínua (27/12/2026): reparte a cota e leva o jogo encerrado direto ao histórico."""
+
+    def cfg(self):
+        from collector import main as m
+        return m.load_config()
+
+    def test_jogo_encerrado_entra_no_historico_uma_vez(self):
+        cfg = a.effective({**CFG, "apisports": {**CFG["apisports"], "live_adaptive": True}})
+        st = MemoryStore()
+        s = S({"2026-11-15": [g(7, d="2026-11-15"), live_game(5, "2026-11-15", "Q2", (27,), (23,))]})
+        out = a.run_live(cl(s), st, cfg, today=date(2026, 11, 15), now_ts=NOON)
+        self.assertEqual((out["new"], out["calls"]), (1, 1))      # sem chamada a mais
+        self.assertEqual([x["gid"] for x in st.teams["as_tm_1"]["games"]], ["as_gm_7"])
+        flags = {x["id"]: x.get("ok") for x in st.meta["agenda"]["games"]}
+        self.assertEqual(flags, {"as_gm_7": 1, "as_gm_5": None})  # o jogo em andamento não é marcado
+        st.teams.clear()
+        out = a.run_live(cl(s), st, cfg, today=date(2026, 11, 15), now_ts=NOON + 900)
+        self.assertEqual((out["new"], st.teams), (0, {}))         # já marcado: não relê nem regrava
+        self.assertEqual({x["id"]: x.get("ok") for x in st.meta["agenda"]["games"]}["as_gm_7"], 1)
+
+    def test_madrugada_so_busca_ontem_se_ha_jogo_por_terminar(self):
+        cfg = a.effective({**CFG, "apisports": {**CFG["apisports"], "live_adaptive": True}})
+        night = NOON - 9 * 3600   # 03:00 UTC
+        for status, calls in (("Q3", ["2026-11-14", "2026-11-15"]), ("FT", ["2026-11-15"])):
+            st, s = MemoryStore(), S({})
+            st.set_meta("agenda", {"games": [{"id": "as_gm_1", "t": night - 4 * 3600, "st": status}]})
+            a.run_live(cl(s), st, cfg, today=date(2026, 11, 15), now_ts=night)
+            self.assertEqual(s.calls, calls)
+
+    def test_espera_quando_nao_ha_jogo(self):
+        ag = lambda t, st: {"games": [{"id": "x", "t": t, "st": st}]}
+        self.assertTrue(a.games_running(ag(NOON - 3600, "Q2"), NOON))
+        self.assertTrue(a.games_running(ag(NOON - 60, "NS"), NOON))      # deveria ter começado
+        self.assertFalse(a.games_running(ag(NOON + 3600, "NS"), NOON))
+        self.assertFalse(a.games_running(ag(NOON - 3600, "FT"), NOON))
+        self.assertTrue(a.games_running({}, NOON))                       # sem agenda: coleta
+
+    def test_um_dia_inteiro_cabe_na_cota_gratuita(self):
+        from datetime import datetime, timezone
+        from collector import main as m
+        cfg, st = self.cfg(), MemoryStore()
+        start = NOON - 12 * 3600
+        st.set_meta("agenda", {"games": [{"id": str(i), "t": start + i * 3600, "st": "Q1"} for i in range(-2, 24)]})
+        now, live = [start], []
+
+        def act(step):
+            day = datetime.fromtimestamp(now[0], timezone.utc)
+            q = st.get_meta("quota_apisports")
+            used = q.get("used", 0) if q.get("date") == day.date().isoformat() else 0
+            if step == "full":
+                used += 3
+                st.set_meta("status_apisports", {"lastRun": day.isoformat()})
+            else:
+                used += 2 if day.hour < 6 else 1
+                live.append(now[0])
+                st.set_meta("status_live", {"lastTs": now[0]})
+            st.set_meta("quota_apisports", {"date": day.date().isoformat(), "used": used})
+            return 0
+
+        m.run_cycle(cfg, 24 * 60 - 1, store=st, act=act, clock=lambda: now[0],
+                    sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertLessEqual(st.meta["quota_apisports"]["used"], 90)
+        gaps = [b - x for x, b in zip(live, live[1:])]
+        self.assertLessEqual(max(gaps), 31 * 60)      # nunca mais de 30 min sem atualizar
+        self.assertLessEqual(sum(gaps) / len(gaps), 27 * 60)
+        self.assertGreaterEqual(min(gaps), 11 * 60)
+
+    def test_falha_nao_derruba_e_completa_nao_insiste(self):
+        from collector import main as m
+        now, seen = [NOON], []
+
+        def act(step):
+            seen.append(step)
+            if step == "live":
+                st.set_meta("status_live", {"lastTs": now[0]})
+            return 0
+        st = MemoryStore()          # sem status: a completa está sempre "vencida"
+        m.run_cycle(self.cfg(), 90, store=st, act=act, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertEqual(seen.count("full"), 2)
+        now[0] = NOON
+        rc = m.run_cycle(self.cfg(), 600, store=st, act=lambda s: 1 / 0, clock=lambda: now[0],
+                         sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertEqual(rc, 1)     # cinco falhas seguidas: aparece como erro no GitHub
 
 
 def ou(name, lines):
@@ -315,10 +403,10 @@ class OddsTests(unittest.TestCase):
     def test_cli_respeita_reserva_e_plano(self):
         from collector import main as m
         st = MemoryStore()
-        st.set_meta("quota_apisports", {"date": m.today_utc().isoformat(), "used": 79})
+        st.set_meta("quota_apisports", {"date": "2026-11-15", "used": 83})
         calls = []
         m.run_odds_cli(m.load_config(), store=st, client_factory=lambda b: calls.append(b), now_ts=NOON)
-        self.assertEqual(calls, [])   # 90 - 79 - reserva 12 < 1
+        self.assertEqual(calls, [])   # 90 - 83 - reservas (7 ao vivo, 12 odds) < 1
         st.set_meta("quota_apisports", {"date": m.today_utc().isoformat(), "used": 50})
         budget, _ = m.odds_budget(st, a.effective(m.load_config())["apisports"])
         self.assertEqual(budget, 4)   # plano gratuito: 4 chamadas por dia

@@ -356,22 +356,160 @@ def run_backtest_v2(teams, trace=None):
             "duplicatesSkipped": info["duplicates"], "leakFree": True}, info["league"]
 
 
-def run(store, today_iso):
-    """Roda uma vez por dia. Lê todas as equipes (1 leitura por equipe) e grava 2 documentos.
+# =====================================================================================
+# Backtest v3 (em uso). O v2 é o "campeão anterior": roda nos mesmos jogos e serve de vigia.
+# =====================================================================================
+GATE_DAYS = 14        # janela do vigia
+GATE_T = 2.0          # quanto o v2 precisa ser melhor, de forma consistente, para acender o alerta
+
+
+def paired_t(diffs):
+    """t pareado: média das diferenças sobre a incerteza dela."""
+    n = len(diffs)
+    s = M.sd(diffs) if n > 1 else None
+    return sum(diffs) / n / s * math.sqrt(n) if s else 0.0
+
+
+def run_backtest_v3(teams, trace=None):
+    """Avalia o v3 contra o v2 e a média da liga, jogo a jogo, só com jogos anteriores."""
+    from . import walkforward as W
+
+    per = {k: defaultdict(float) for k in M.PERIODS}
+    bins = [[0, 0.0, 0.0] for _ in range(V2_BINS)]
+    calib_games = set()
+    comp = defaultdict(lambda: defaultdict(float))
+    online = {m: defaultdict(lambda: [0, 0.0]) for m in ("v3", "v2")}
+    by_game = []          # (data, log loss v2 menos log loss v3), média dos períodos do jogo
+    first = {}
+
+    def on_group(ctxs):
+        pending = []
+        for c in ctxs:
+            g = c["g"]
+            first.setdefault("date", g["date"])
+            if g["date"] == first["date"]:
+                continue
+            e, diff, nk = g["e"], 0.0, 0
+            snap = {k: c["league"].snapshot(g["cid"], g["women"], k) for k in M.PERIODS}
+            for k in M.PERIODS:
+                if not M.usable(e, k):
+                    continue
+                y, L = M.value(e, k, "sum"), snap[k]
+                pred = {"v3": M.project_v3(c["rowsA"], c["rowsB"], k, L, snap["reg"]),
+                        "v2": M.project_v2(c["rowsA"], c["rowsB"], k, L)}
+                for m, pr in pred.items():
+                    pending.append((m, k, ((y - pr["mean"]) / pr["sd"]) ** 2))
+                    pr["sd"] *= M.sd_scale(*online[m][k])
+                mu, sd = pred["v3"]["mean"], pred["v3"]["sd"]
+                if trace is not None:
+                    trace.append((g["gid"], k, round(mu, 6), round(sd, 6)))
+                ref = _league_ref(L)
+                ref_sd = L["sd"] if L["n"] >= 15 and L["sd"] else L["pooled"]
+                line0 = math.floor(ref) + 0.5
+                d = per[k]
+                d["n"] += 1
+                d["abs"] += abs(mu - y)
+                d["err"] += mu - y
+                d["absV2"] += abs(pred["v2"]["mean"] - y)
+                d["absLiga"] += abs(ref - y)
+                ll = {"v3": 0.0, "v2": 0.0}
+                for off in V2_OFFS:
+                    line = line0 + off * V2_UNIT[k]
+                    hit = 1.0 if y > line else 0.0
+                    ps = {m: M.prob_over(pr["mean"], pr["sd"], line) for m, pr in pred.items()}
+                    for m, q in ps.items():
+                        q = min(0.9999, max(0.0001, q))
+                        ll[m] -= math.log(q if hit else 1 - q) / len(V2_OFFS)
+                    d["lines"] += 1
+                    d["brier"] += (ps["v3"] - hit) ** 2
+                    d["brierV2"] += (ps["v2"] - hit) ** 2
+                    d["brierLiga"] += (M.prob_over(ref, ref_sd, line) - hit) ** 2
+                    if off == 0:
+                        for m, tag in (("v3", ""), ("v2", "V2")):
+                            side_ok = (ps[m] > 0.5) == (hit == 1.0)
+                            d["hit" + tag] += side_ok
+                            if max(ps[m], 1 - ps[m]) >= 0.6:
+                                d["n60" + tag] += 1
+                                d["hit60" + tag] += side_ok
+                    if k in M.QUARTER_KEYS:
+                        b = bins[min(int(ps["v3"] * V2_BINS), V2_BINS - 1)]
+                        b[0] += 1
+                        b[1] += ps["v3"]
+                        b[2] += hit
+                        calib_games.add(g["gid"])
+                diff += ll["v2"] - ll["v3"]
+                nk += 1
+                if k in M.QUARTER_KEYS:
+                    cc = comp[g["cid"]]
+                    cc["name"] = g["cname"]
+                    cc["n"] += 1
+                    cc["abs"] += abs(mu - y)
+                    cc["absLiga"] += abs(ref - y)
+            if nk:
+                by_game.append((g["date"], diff / nk))
+        for m, k, zz in pending:   # só depois do horário inteiro: jogos simultâneos não se enxergam
+            online[m][k][0] += 1
+            online[m][k][1] += zz
+
+    info = W.walk(teams, on_group)
+
+    def r(x, nd=2):
+        return round(x, nd)
+
+    periods = {}
+    for k, d in per.items():
+        n, L = d["n"], d["lines"]
+        periods[k] = {"n": 0} if not n else {
+            "n": int(n), "mae": r(d["abs"] / n), "bias": r(d["err"] / n), "maeV2": r(d["absV2"] / n),
+            "maeLiga": r(d["absLiga"] / n), "brier": r(d["brier"] / L, 4), "brierV2": r(d["brierV2"] / L, 4),
+            "brierLiga": r(d["brierLiga"] / L, 4), "hit": r(d["hit"] / n, 4), "hitV2": r(d["hitV2"] / n, 4),
+            "n60": int(d["n60"]), "hit60": r(d["hit60"] / d["n60"], 4) if d["n60"] else None}
+    total = sum(b[0] for b in bins)
+    calibration = [{"lo": i / V2_BINS, "hi": (i + 1) / V2_BINS, "n": int(b[0]),
+                    "p": r(b[1] / b[0], 3) if b[0] else None, "freq": r(b[2] / b[0], 3) if b[0] else None}
+                   for i, b in enumerate(bins)]
+    ece = sum(b[0] / total * abs(b[1] / b[0] - b[2] / b[0]) for b in bins if b[0]) if total else None
+    if not total:
+        status = "sem dados"
+    elif len(calib_games) < V2_MIN_GAMES:
+        status = "amostra insuficiente"
+    else:
+        status = "calibrado" if ece <= ECE_OK else "aceitável" if ece <= ECE_FAIR else "descalibrado"
+    days = sorted({d for d, _ in by_game})[-GATE_DAYS:]
+    recent = [x for d, x in by_game if d in set(days)]
+    t_recent = paired_t(recent)
+    gate = {"vs": "v2", "days": len(days), "games": len(recent), "t": r(t_recent), "tAll": r(paired_t([x for _, x in by_game])),
+            "status": "alerta" if t_recent < -GATE_T else "ok"}
+    by_comp = sorted(({"cid": cid, "name": c["name"], "n": int(c["n"] / 4), "mae": r(c["abs"] / c["n"]),
+                       "maeLiga": r(c["absLiga"] / c["n"])} for cid, c in comp.items()), key=lambda x: -x["n"])[:20]
+    scale = {k: r(M.sd_scale(n, s), 4) for k, (n, s) in online["v3"].items()}
+    scale["total"] = scale.get("reg", 1.0)
+    return {"model": "v3", "updatedAt": now_iso(), "games": int(max((d["n"] for d in per.values()), default=0)),
+            "params": {**M.V3, "minCalibGames": V2_MIN_GAMES,
+                       "liveWeights": {str(k): v for k, v in M.LIVE_WEIGHT_V2.items()}},
+            "periods": periods, "calibration": calibration, "calibrationGames": len(calib_games),
+            "calibrationCases": int(total), "ece": r(ece, 4) if ece is not None else None,
+            "calibrationStatus": status, "byComp": by_comp, "sdScale": scale, "gate": gate,
+            "duplicatesSkipped": info["duplicates"], "leakFree": True}
+
+
+def run(store, today_iso, slot=None):
+    """Roda uma vez por dia ou, com slot (ex.: faixa de 6 h), uma vez por faixa. Lê todas as equipes (1 leitura por equipe) e grava 2 documentos.
 
     meta/priors mantém os campos antigos (global, comps) e ganha "v2" (médias e dispersões por liga,
-    usadas pelo painel). meta/backtest passa a trazer o v2, com o original em "reference".
+    usadas pelo painel). meta/backtest traz o v3, com o v2 nas mesmas linhas e o original em "reference".
     """
     state = store.get_meta("backtest")
-    if state.get("date") == today_iso:
+    if state.get("date") == today_iso and state.get("slot") == slot:
         return None
     teams = store.all_teams()
     priors = compute_priors(collect_games(teams))
     priors["updatedAt"] = now_iso()
-    result, league = run_backtest_v2(teams)
-    priors["v2"] = {**league.export(), "sdScale": result["sdScale"]}
-    result["date"] = today_iso
-    # O modelo original roda só como referência: uma falha nele não pode impedir a gravação do v2.
+    old, league = run_backtest_v2(teams)
+    result = run_backtest_v3(teams)
+    priors["v2"] = {**league.export(), "sdScale": old["sdScale"], "sdScaleV3": result["sdScale"]}
+    result["date"], result["slot"] = today_iso, slot
+    # O modelo original roda só como referência: uma falha nele não pode impedir a gravação do v3.
     try:
         ref = run_backtest(teams)
         result["reference"] = {k: ref[k] for k in ("games", "periods", "ece", "calibrationStatus", "calibrationCases")}

@@ -201,8 +201,57 @@ def project_v2(rows_a, rows_b, key, L, params=None, recency=False):
             "shrinkA": sa, "shrinkB": sb}
 
 
+# =====================================================================================
+# Modelo v3 (em uso desde 27/12/2026). O v2 continua acima, avaliado lado a lado no backtest.
+#
+# O que mudou, com o motivo:
+# - o desvio de cada equipe entra INTEIRO (o v2 usava metade). O total de um jogo soma o efeito
+#   das duas equipes; cortar pela metade subestimava jogos entre duas equipes acima da média;
+# - quartos e tempos usam o desvio medido no JOGO INTEIRO, na proporção do período. O histórico
+#   de um quarto isolado é ruidoso demais para poucos jogos;
+# - o encolhimento subiu (6 jogos virtuais para equipe e liga) para compensar o peso maior.
+# Escolhido entre 82 variantes nos jogos até 13/12/2026 e conferido uma única vez nos 2.572 jogos
+# de 14 a 27/12/2026. Ver relatorio/04_modelo_v3.md. Não mude sem rodar o backtest de novo.
+# =====================================================================================
+V3 = {"k_team": 6.0, "k_comp": 6.0, "k_sd": 40.0}
+
+
+def project_v3(rows_a, rows_b, key, L, R, params=None):
+    """Projeção do total do período, dispersão preditiva e pontos de cada time.
+
+    L: dados da liga no período. R: dados da liga no tempo regulamentar ("reg").
+    """
+    p = {**V3, **(params or {})}
+    lm, s, kt = league_mean(L, p["k_comp"]), league_sd(L, p["k_sd"]), p["k_team"]
+    whole = key in ("reg", "total")
+    base_key, base_lm = (key, lm) if whole else ("reg", league_mean(R, p["k_comp"]))
+    ratio = 1.0 if whole else lm / base_lm
+
+    def side(rows):
+        use = [e for e in rows if usable(e, base_key)]
+        n = len(use)
+        if not n:
+            return 0, 0.0, 0.0, 0.0
+        w, half = n / (n + kt), base_lm / 2
+        off = sum(value(e, base_key, "for") for e in use) / n - half
+        dfn = sum(value(e, base_key, "against") for e in use) / n - half
+        return n, w, w * off * ratio, w * dfn * ratio
+
+    na, wa, off_a, def_a = side(rows_a)
+    nb, wb, off_b, def_b = side(rows_b)
+    # incerteza das médias: jogos com o próprio período disponível (ligas em tempos não têm quartos)
+    ka = sum(1 for e in rows_a if usable(e, key))
+    kb = sum(1 for e in rows_b if usable(e, key))
+    nl = L.get("n") or 0
+    var = s * s * (1 + 1 / (nl + p["k_comp"]) + 1 / (ka + kt) + 1 / (kb + kt))
+    pa, pb = lm / 2 + off_a + def_b, lm / 2 + off_b + def_a
+    return {"mean": pa + pb, "sd": math.sqrt(var) * (L.get("scale") or 1.0), "league": lm, "leagueSd": s,
+            "nA": na, "nB": nb, "shrinkA": wa, "shrinkB": wb, "pointsA": pa, "pointsB": pb}
+
+
 # ---------------- Ao vivo (v2) ----------------
-# Peso do ritmo observado, escolhido no backtest (era 20/30/40%, sem calibração).
+# Peso do ritmo observado, escolhido no backtest (era 20/30/40%, sem calibração). Reconferido com o
+# v3 em 27/12/2026: continua no ponto ótimo.
 LIVE_WEIGHT_V2 = {1: 0.1, 2: 0.2, 3: 0.3}
 
 

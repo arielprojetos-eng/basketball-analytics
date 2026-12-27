@@ -1,7 +1,7 @@
 import { DEMO, CONFIGURED, getMetas, cachedMetas, getTeam } from "./data.js";
 import {
   PERIODS, sample, summarize, overPct, lineGrid, projections, shrunkSd, priorFor, centralLine,
-  usable, leagueInfo, projectV2, liveV2, pOver, LIVE_WEIGHT_V2,
+  usable, leagueInfo, projectV3, liveV2, pOver, LIVE_WEIGHT_V2,
 } from "./stats.js";
 
 const $ = (id) => document.getElementById(id);
@@ -9,6 +9,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const f1 = (x) => (x == null || Number.isNaN(x) ? "–" : x.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
 const f2 = (x) => (x == null ? "–" : x.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const pc = (x) => (x == null ? "–" : Math.round(x) + "%");
+const pc1 = (x) => (x == null ? "–" : `${f1(x * 100)}%`); // fração em %, com uma casa
 const fl = (x) => x.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const hhmm = (d) => d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 const NS = [5, 10, 20];
@@ -63,6 +64,7 @@ async function init() {
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshLive(); });
 }
 
+let lastFull = null;   // última coleta completa, para o aviso de atualização do topo
 let lastLiveFetch = 0;
 async function refreshLive() {
   if (document.hidden || DEMO || Date.now() - lastLiveFetch < 120000) return;
@@ -71,6 +73,7 @@ async function refreshLive() {
     const m = await getMetas(["agenda", "status_live"]);
     agenda = m.agenda || agenda;
     statusLive = m.status_live || statusLive;
+    renderStatusChip(lastFull);
     renderAgenda();
     renderLiveGames();
     if (currentTab === "live") renderLive();
@@ -80,7 +83,8 @@ async function refreshLive() {
 function applyData(m) {
   index = m.index; agenda = m.agenda; priors = m.priors; backtestRes = m.backtest; statusLive = m.status_live;
   const runs = [m.status, m.status_apisports].filter((x) => x && x.lastRun).sort((x, y) => (x.lastRun < y.lastRun ? 1 : -1));
-  renderStatusChip(runs[0]);
+  lastFull = runs[0];
+  renderStatusChip(lastFull);
   renderCoverage(index, [
     { name: "API-Sports", status: m.status_apisports, backfill: m.backfill_apisports, live: m.status_live },
     { name: "Basketball API", status: m.status, backfill: m.backfill },
@@ -198,16 +202,18 @@ function syncChips() {
 
 // ---------- modelo ----------
 // Linhas da projeção: mesma liga, até 20 jogos, jogos válidos para o período (configuração do backtest).
-const modelRows = (team, key) => sample((team?.games || []).filter((e) => usable(e, key)), { n: MODEL_N, cid: state.comp });
+const modelRows = (team) => sample((team?.games || []).filter((e) => usable(e, "reg")), { n: MODEL_N, cid: state.comp });
+// O modelo original usa só os jogos com o próprio período.
+const periodRows = (team, key) => sample((team?.games || []).filter((e) => usable(e, key)), { n: MODEL_N, cid: state.comp });
 
 function modelFor(ta, tb, key) {
-  const rA = modelRows(ta, key), rB = modelRows(tb, key);
   const L = leagueInfo(priors, state.comp, compName(), key);
   if (L) {
-    const p = projectV2(rA, rB, key, L);
+    const p = projectV3(modelRows(ta), modelRows(tb), key, L, leagueInfo(priors, state.comp, compName(), "reg"));
     return { v2: true, mean: p.mean, sd: p.sd, pa: p.pointsA, pb: p.pointsB, nA: p.nA, nB: p.nB, wA: p.shrinkA, wB: p.shrinkB, league: p.league, L };
   }
-  // meta/priors ainda sem o v2 (antes da primeira coleta com o código novo): modelo original
+  // meta/priors ainda sem os dados da liga: modelo original
+  const rA = periodRows(ta, key), rB = periodRows(tb, key);
   const A = summarize(rA, key), B = summarize(rB, key);
   if (!A.n || !B.n) return null;
   const P = projections(A, B);
@@ -233,7 +239,7 @@ async function render() {
     return;
   }
   if (my !== token) return;
-  // equipe sem histórico ainda: segue com histórico vazio (a projeção v2 usa a liga)
+  // equipe sem histórico ainda: segue com histórico vazio (a projeção usa a liga)
   ta = ta || (state.a ? { id: state.a, name: state.aName || "Equipe A", games: [] } : null);
   tb = tb || (state.b ? { id: state.b, name: state.bName || "Equipe B", games: [] } : null);
   setMatchBar(ta, tb);
@@ -248,7 +254,7 @@ async function render() {
   const A = summarize(rowsA, k, state.recency), B = summarize(rowsB, k, state.recency);
   const label = PERIODS.find((p) => p.key === k).label;
   const P = modelFor(ta, tb, k);
-  const halvesOnly = ["q1", "q2", "q3", "q4"].includes(k) && modelRows(ta, k).length === 0 && modelRows(ta, "h1").length > 0;
+  const halvesOnly = ["q1", "q2", "q3", "q4"].includes(k) && periodRows(ta, k).length === 0 && periodRows(ta, "h1").length > 0;
 
   $("result").innerHTML = `<div class="board">
     ${halvesOnly ? `<div class="note warn">Esta liga chega com placar por tempo, não por quarto. Use 1º tempo, 2º tempo ou jogo.</div>` : ""}
@@ -288,11 +294,11 @@ function heroCard(P, label, ta, tb) {
   const line = centralLine(P.mean);
   const shr = (w, n) => (P.v2 ? `${n} jogo${n === 1 ? "" : "s"}, peso ${Math.round(w * 100)}%` : `${n} jogo${n === 1 ? "" : "s"}`);
   const tag = P.v2
-    ? (["calibrado", "aceitável"].includes(backtestRes?.calibrationStatus) ? `<span class="tag green">modelo v2 validado</span>` : `<span class="tag warn">modelo v2, calibração pendente</span>`)
+    ? (["calibrado", "aceitável"].includes(backtestRes?.calibrationStatus) ? `<span class="tag green">modelo v3 validado</span>` : `<span class="tag warn">modelo v3, calibração pendente</span>`)
     : `<span class="tag warn">modelo original</span>`;
   const how = P.v2
-    ? `Média da liga (${fl(P.league)}) ajustada pelo histórico das equipes na proporção da amostra: com poucos jogos, a equipe pesa pouco. ${P.nA + P.nB === 0 ? "Sem jogos das equipes nesta liga: vale só a média da liga." : ""}`
-    : `Projeção cruzada do modelo original. O v2 entra quando a coleta gravar os dados da liga.`;
+    ? `Média da liga (${fl(P.league)}) ajustada pelo que as duas equipes costumam fazer no jogo inteiro, na proporção da amostra: com poucos jogos, a equipe pesa pouco. ${P.nA + P.nB === 0 ? "Sem jogos das equipes nesta liga: vale só a média da liga." : ""}`
+    : `Projeção cruzada do modelo original. O v3 entra quando a coleta gravar os dados da liga.`;
   return `<section class="group hero">
     <div class="hero-top"><div class="hero-l">Total projetado, ${esc(label.toLowerCase())}</div>${tag}</div>
     <div class="hero-k">${fl(P.mean)}<small>± ${fl(P.sd)} pts</small></div>
@@ -444,8 +450,8 @@ function renderLiveGames() {
 function isHalvesLeague() {
   if (!lastRows) return false;
   const { ta, tb } = lastRows;
-  const q = modelRows(ta, "q1").length + modelRows(tb, "q1").length;
-  const h = modelRows(ta, "h1").length + modelRows(tb, "h1").length;
+  const q = periodRows(ta, "q1").length + periodRows(tb, "q1").length;
+  const h = periodRows(ta, "h1").length + periodRows(tb, "h1").length;
   const Lq = leagueInfo(priors, state.comp, compName(), "q1"), Lh = leagueInfo(priors, state.comp, compName(), "h1");
   return q === 0 && (h > 0 || (Lq && Lq.n === 0 && Lh && Lh.n >= 5));
 }
@@ -586,44 +592,46 @@ function calibrationSvg(cal) {
 function renderModel(bt) {
   const box = $("modelo");
   if (!bt || !bt.games) {
-    box.innerHTML = `<div class="empty">Ainda sem jogos avaliados. O backtest roda uma vez por dia, na primeira coleta completa.</div>`;
+    box.innerHTML = `<div class="empty">Ainda sem jogos avaliados. O backtest roda a cada 6 horas, junto da coleta completa.</div>`;
     return;
   }
   const st = bt.calibrationStatus || "sem dados";
   const [cls, title, sub] = CAL_TXT[st] || CAL_TXT["sem dados"];
   const ece = bt.ece != null ? (bt.ece * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) : "–";
-  if (bt.model !== "v2") { box.innerHTML = legacyModel(bt, cls, title, sub, ece); return; }
+  if (bt.model !== "v3") { box.innerHTML = legacyModel(bt, cls, title, sub, ece); return; }
   const rows = Object.entries(PLABEL).map(([k, l]) => {
     const d = bt.periods?.[k];
     if (!d || !d.n) return "";
     const best = Math.min(d.mae, d.maeLiga);
-    return `<tr><td>${l}</td><td class="r">${d.n}</td><td class="r ${d.mae === best ? "best" : ""}">${f2(d.mae)}</td><td class="r ${d.maeLiga === best && d.mae !== best ? "best" : "worse"}">${f2(d.maeLiga)}</td>
-      <td class="r">${d.nOrig ? `${f2(d.maeOrig)} <span class="n">vs ${f2(d.maeV2Same)}</span>` : "–"}</td>
-      <td class="r">${d.brier.toFixed(3).replace(".", ",")}</td><td class="r hide-sm">${d.brierOrig != null ? d.brierOrig.toFixed(3).replace(".", ",") : "–"}</td>
+    return `<tr><td>${l}</td><td class="r">${d.n}</td><td class="r"><b>${pc1(d.hit)}</b></td><td class="r">${pc1(d.hitV2)}</td><td class="r hide-sm">${pc1(d.hit60)} <span class="n">${d.n60}</span></td>
+      <td class="r ${d.mae === best ? "best" : ""}">${f2(d.mae)}</td><td class="r ${d.maeLiga === best && d.mae !== best ? "best" : "worse"}">${f2(d.maeLiga)}</td>
+      <td class="r">${f2(d.maeV2)}</td>
       <td class="r hide-sm">${d.bias > 0 ? "+" : ""}${f2(d.bias)}</td></tr>`;
   }).join("");
   const comps = (bt.byComp || []).filter((c) => c.n >= 10).map((c) => `<tr><td>${esc(c.name)}</td><td class="r">${c.n}</td><td class="r ${c.mae <= c.maeLiga ? "best" : ""}">${f2(c.mae)}</td><td class="r">${f2(c.maeLiga)}</td></tr>`).join("");
-  const ref = bt.reference;
+  const ref = bt.reference, gate = bt.gate;
+  const reg = bt.periods?.reg || {};
   const lw = bt.params?.liveWeights || {};
   box.innerHTML = `
     <section class="group verdict ${cls}"><div class="vk">${ece}</div><b>${title}</b><span>${sub} Erro de calibração de ${ece} p.p. em ${bt.calibrationGames} jogos (mínimo ${bt.params?.minCalibGames ?? 300}).</span></section>
     <section class="group"><div class="statgrid">
       <div class="stat"><b>${bt.games}</b><small>jogos avaliados</small></div>
-      <div class="stat"><b>${f2(bt.periods?.q1?.mae)}</b><small>erro médio no 1º quarto, pontos</small></div>
+      <div class="stat"><b>${pc1(reg.hit)}</b><small>acerto de lado no jogo inteiro</small></div>
       <div class="stat"><b>${bt.duplicatesSkipped ?? 0}</b><small>duplicatas entre fontes ignoradas</small></div>
-      <div class="stat"><b>${esc(new Date(bt.updatedAt).toLocaleDateString("pt-BR"))}</b><small>última avaliação</small></div>
+      <div class="stat"><b>${esc(new Date(bt.updatedAt).toLocaleDateString("pt-BR"))}</b><small>última avaliação, às ${esc(hhmm(new Date(bt.updatedAt)))}</small></div>
     </div></section>
-    <section class="group"><div class="group-h"><h3>Erro por período</h3><span>menor é melhor</span></div>
-      <div class="tw"><table><thead><tr><th>Período</th><th class="r">Jogos</th><th class="r">Erro v2</th><th class="r">Erro liga</th><th class="r">Erro original</th><th class="r">Brier v2</th><th class="r hide-sm">Brier original</th><th class="r hide-sm">Viés v2</th></tr></thead><tbody>${rows}</tbody></table></div>
-      <p class="hint" style="padding:0 16px 16px">Erro: diferença média, em pontos, entre a projeção e o total real. A coluna do original compara só os jogos em que ele projetava (o número ao lado é o v2 nesses mesmos jogos). Brier mede as chances de Over: 0 é perfeito e 0,25 é o mesmo que chutar 50%. Cada jogo foi previsto só com jogos anteriores a ele.</p></section>
+    <section class="group"><div class="group-h"><h3>Desempenho por período</h3><span>v3 contra v2</span></div>
+      <div class="tw"><table><thead><tr><th>Período</th><th class="r">Jogos</th><th class="r">Acerto v3</th><th class="r">Acerto v2</th><th class="r hide-sm">Acerto com 60%+</th><th class="r">Erro v3</th><th class="r">Erro liga</th><th class="r">Erro v2</th><th class="r hide-sm">Viés v3</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p class="hint" style="padding:0 16px 16px">Erro: diferença média, em pontos, entre a projeção e o total real. Acerto: com que frequência o modelo apontou o lado certo (Over ou Under) numa linha igual à média da liga; a linha da casa de apostas costuma ser mais difícil. "Com 60%+" conta só as vezes em que a chance prevista era de 60% ou mais, com a quantidade ao lado. Cada jogo foi previsto só com jogos anteriores a ele.</p></section>
     <div class="split2">
       <section class="group pad"><h3 style="margin:0 0 6px;font-size:15px">Calibração das chances (quartos)</h3>${calibrationSvg(bt.calibration || [])}
         <p class="hint">Cada ponto é uma faixa de chance prevista; quanto mais perto da diagonal, mais confiável o percentual. O tamanho mostra quantos casos há na faixa.</p></section>
       <section class="group"><div class="group-h"><h3>Erro por liga (quartos)</h3><span>ligas com 10+ jogos</span></div>
-        <div class="tw"><table><thead><tr><th>Liga</th><th class="r">Jogos</th><th class="r">v2</th><th class="r">Liga</th></tr></thead><tbody>${comps || `<tr><td colspan="4">Sem ligas com amostra suficiente.</td></tr>`}</tbody></table></div></section>
+        <div class="tw"><table><thead><tr><th>Liga</th><th class="r">Jogos</th><th class="r">v3</th><th class="r">Liga</th></tr></thead><tbody>${comps || `<tr><td colspan="4">Sem ligas com amostra suficiente.</td></tr>`}</tbody></table></div></section>
     </div>
     <section class="group pad"><h3 style="margin:0 0 4px;font-size:15px">Como o modelo funciona</h3>
-      <p class="hint">Parte da média da liga no período (encolhida para a média global do mesmo gênero quando a liga tem poucos jogos) e soma o desvio de cada equipe na proporção n/(n + ${bt.params?.k_team ?? 4}): com 4 jogos a equipe pesa 50%. A dispersão vem da liga, corrigida pelo que o backtest observou. Ao vivo, o ritmo do jogo pesa ${Math.round((lw["1"] ?? 0.1) * 100)}%, ${Math.round((lw["2"] ?? 0.2) * 100)}% e ${Math.round((lw["3"] ?? 0.3) * 100)}% após o 1º, 2º e 3º quartos.</p>
+      <p class="hint">Parte da média da liga no período (encolhida para a média global do mesmo gênero quando a liga tem poucos jogos) e soma o quanto cada equipe foge dessa média no jogo inteiro, na proporção n/(n + ${bt.params?.k_team ?? 6}): com 6 jogos a equipe pesa 50%. Quartos e tempos usam a mesma medida, porque o histórico de um quarto isolado engana com poucos jogos. A dispersão vem da liga, corrigida pelo que o backtest observou. Ao vivo, o ritmo do jogo pesa ${Math.round((lw["1"] ?? 0.1) * 100)}%, ${Math.round((lw["2"] ?? 0.2) * 100)}% e ${Math.round((lw["3"] ?? 0.3) * 100)}% após o 1º, 2º e 3º quartos.</p>
+      ${gate ? `<p class="hint"><b>Vigia: ${gate.status === "alerta" ? "alerta" : "tudo certo"}.</b> ${gate.status === "alerta" ? `Nos últimos ${gate.days} dias o v2 foi consistentemente melhor que o v3: vale revisar o modelo.` : `A cada avaliação o v3 é comparado com o v2 nos mesmos jogos; se o v2 for consistentemente melhor em ${gate.days} dias, o aviso aparece aqui.`}</p>` : ""}
       ${ref && !ref.error ? `<p class="hint">Referência, modelo original no mesmo dia: ${ref.games} jogos avaliáveis, calibração ${esc(ref.calibrationStatus)}${ref.ece != null ? ` (${(ref.ece * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} p.p.)` : ""}.</p>` : ""}</section>`;
 }
 
@@ -633,7 +641,7 @@ function legacyModel(bt, cls, title, sub, ece) {
     if (!d || !d.n) return "";
     return `<tr><td>${l}</td><td class="r">${d.n}</td><td class="r">${f2(d.maeSimple)}</td><td class="r">${f2(d.bias)}</td><td class="r">${d.brierModel?.toFixed(3).replace(".", ",")}</td><td class="r">${d.brierFreq?.toFixed(3).replace(".", ",")}</td></tr>`;
   }).join("");
-  return `<section class="group verdict ${cls}"><div class="vk">${ece}</div><b>${title}</b><span>${sub} Formato antigo do backtest: a próxima coleta completa grava a avaliação do modelo v2.</span></section>
+  return `<section class="group verdict ${cls}"><div class="vk">${ece}</div><b>${title}</b><span>${sub} Formato antigo do backtest: a próxima coleta completa grava a avaliação do modelo v3.</span></section>
     <section class="group"><div class="tw"><table><thead><tr><th>Período</th><th class="r">Jogos</th><th class="r">Erro</th><th class="r">Viés</th><th class="r">Brier modelo</th><th class="r">Brier frequência</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 

@@ -5,8 +5,9 @@ já com os pontos de cada quarto. Uma chamada por data, em vez de uma por jogo.
 
 Particularidade: erros de plano e de cota vêm com HTTP 200 e o campo "errors" preenchido.
 """
+import math
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -197,6 +198,18 @@ def agenda_entry(g, cfg):
     return entry
 
 
+def is_finished(g, cfg):
+    done = cfg.get("apisports", {}).get("finished_status", ["FT", "AOT"])
+    return (g.get("status") or {}).get("short") in done
+
+
+def mark_ok(entry, g, cfg, on=True):
+    """Marca na agenda o jogo encerrado que já foi levado ao histórico."""
+    if on and is_finished(g, cfg):
+        entry["ok"] = 1
+    return entry
+
+
 def quarter_list(side):
     out = []
     for i in range(1, 5):
@@ -272,14 +285,16 @@ def run(client, store, cfg, today=None):
     try:
         # Ontem até depois de amanhã (UTC): cobre ontem, hoje e amanhã inteiros no horário de Brasília,
         # inclusive os jogos noturnos (ex.: NBA às 21h-24h, que já caem no dia seguinte em UTC).
-        for d in (today - timedelta(days=1), today, today + timedelta(days=1), today + timedelta(days=2)):
+        # O plano gratuito recusa depois de amanhã: days_ahead = 1 evita gastar a chamada à toa.
+        ahead = cfg.get("apisports", {}).get("days_ahead", 2)
+        for d in (today + timedelta(days=i) for i in range(-1, ahead + 1)):
             try:
                 rows = client.get("/games", {"date": d.isoformat(), "timezone": "UTC"})
             except PlanRestricted as e:
                 summary["note"] = f"plano bloqueou {d.isoformat()}: {e}"[:300]
                 continue
             summary["new"] += ingest_rows(store, cfg, rows)
-            agenda.extend(x for x in (agenda_entry(g, cfg) for g in rows) if x)
+            agenda.extend(mark_ok(agenda_entry(g, cfg), g, cfg) for g in rows if agenda_entry(g, cfg))
         summary["backfillNew"], summary["backfill"] = backfill(client, store, cfg, today=today)
     except BudgetExhausted:
         summary["note"] = summary["note"] or "orçamento da execução esgotado"
@@ -302,22 +317,62 @@ def run(client, store, cfg, today=None):
 
 
 LIVE_STATUS = {"Q1", "Q2", "Q3", "Q4", "OT", "BT", "HT"}
+OVER_STATUS = {"FT", "AOT", "POST", "CANC", "SUSP", "AWD", "ABD", "WO"}   # não muda mais (ou não hoje)
+GAME_SPAN = 4 * 3600   # depois disso, um jogo sem fim na agenda é considerado encerrado
+
+
+def games_running(agenda, now_ts):
+    """Há jogo em andamento, ou que já deveria ter começado? Sem agenda, assume que sim."""
+    games = agenda.get("games")
+    if not games:
+        return True
+    return any(x["st"] not in OVER_STATUS and x["t"] <= now_ts <= x["t"] + GAME_SPAN for x in games)
+
+
+def live_left(quota, acfg, now_ts):
+    """Chamadas que o ao vivo ainda pode usar hoje (UTC). No modo adaptativo, a reserva das coletas
+    completas diminui conforme elas acontecem (uma a cada 6 h), em vez de ficar parada até o fim do dia."""
+    today = datetime.fromtimestamp(now_ts, timezone.utc).date().isoformat()
+    used = quota.get("used", 0) if quota.get("date") == today else 0
+    reserve = acfg.get("live_reserve", 20)
+    if acfg.get("live_adaptive"):
+        reserve = math.ceil(reserve * math.ceil((86400 - now_ts % 86400) / 21600) / 4)
+    return acfg.get("daily_call_limit", 90) - used - reserve
+
+
+def live_gap(store, cfg, now_ts):
+    """Intervalo entre varreduras, em segundos. Com live_adaptive, reparte as chamadas que sobram
+    pelas horas que faltam até a cota zerar (00:00 UTC), sem passar do mínimo do plano."""
+    acfg = cfg.get("apisports", {})
+    gap = acfg.get("live_min_interval_minutes", 30) * 60
+    if not acfg.get("live_adaptive"):
+        return gap
+    left = live_left(store.get_meta("quota_apisports"), acfg, now_ts)
+    if left <= 0:
+        return 86400
+    # as horas da madrugada (até 06:00 UTC) contam em dobro: nelas a varredura pode custar 2 chamadas
+    second = now_ts % 86400
+    load = (86400 - second) + max(0, 6 * 3600 - second)
+    return max(gap, load / left)
 
 
 def live_due(store, cfg, now_ts):
     """A varredura ao vivo respeita o intervalo mínimo do plano (o agendador pode chamar mais vezes)."""
     last = store.get_meta("status_live").get("lastTs") or 0
+    if cfg.get("apisports", {}).get("live_adaptive"):
+        return now_ts - last >= live_gap(store, cfg, now_ts) - 30
     gap = cfg.get("apisports", {}).get("live_min_interval_minutes", 30) * 60
     # folga para o atraso normal do agendador do GitHub (minutos): 5 min, ou metade do intervalo
     return now_ts - last >= gap - min(300, gap / 2)
 
 
 def run_live(client, store, cfg, today=None, now_ts=None):
-    """Varredura curta: só atualiza os placares (com quartos) na agenda.
+    """Varredura curta: atualiza os placares (com quartos) na agenda.
 
-    Não grava nas equipes: jogos encerrados entram no histórico pela coleta completa, o que evita
-    duas execuções gravando o mesmo documento de equipe ao mesmo tempo. Usa 1 chamada
-    (2 de madrugada em UTC, quando ainda há jogos que começaram na data UTC anterior).
+    Com live_adaptive, os jogos que acabaram de terminar já entram no histórico das equipes, sem
+    gastar chamada (a mesma resposta traz os quartos finais). Cada jogo é marcado na agenda ("ok")
+    para não ser relido. A coleta completa confere tudo de novo e pega o que tiver escapado.
+    Usa 1 chamada (2 de madrugada em UTC, se ainda há jogos da data UTC anterior por terminar).
     """
     import time as _t
     today = today or today_utc()
@@ -325,10 +380,16 @@ def run_live(client, store, cfg, today=None, now_ts=None):
     quota = store.get_meta("quota_apisports")
     if quota.get("date") != today.isoformat():
         quota = {"date": today.isoformat(), "used": 0}
+    adaptive = cfg.get("apisports", {}).get("live_adaptive")
+    old = store.get_meta("agenda").get("games") or []
     dates = [today]
     if (now_ts % 86400) < 6 * 3600:
-        dates.insert(0, today - timedelta(days=1))
-    fresh, note = [], ""
+        midnight = now_ts - now_ts % 86400
+        late = any(x["t"] < midnight and x["st"] not in OVER_STATUS and now_ts <= x["t"] + GAME_SPAN + 3600 for x in old)
+        if late or not old or not adaptive:
+            dates.insert(0, today - timedelta(days=1))
+    known = {x["id"] for x in old if x.get("ok")}
+    fresh, note, new = [], "", 0
     try:
         for d in dates:
             try:
@@ -336,7 +397,10 @@ def run_live(client, store, cfg, today=None, now_ts=None):
             except PlanRestricted as e:
                 note = f"plano bloqueou {d.isoformat()}: {e}"[:300]
                 continue
-            fresh.extend(x for x in (agenda_entry(g, cfg) for g in rows) if x)
+            if adaptive:
+                done = [g for g in rows if is_finished(g, cfg) and f"as_gm_{g.get('id')}" not in known]
+                new += ingest_rows(store, cfg, done)
+            fresh.extend(mark_ok(agenda_entry(g, cfg), g, cfg, adaptive) for g in rows if agenda_entry(g, cfg))
     except BudgetExhausted:
         note = note or "orçamento da execução esgotado"
     except TransientError as e:
@@ -347,12 +411,11 @@ def run_live(client, store, cfg, today=None, now_ts=None):
     finally:
         live = sum(1 for x in fresh if x["st"] in LIVE_STATUS)
         if fresh:
-            old = store.get_meta("agenda").get("games") or []
             store.set_meta("agenda", {"updatedAt": now_iso(), "games": merge_agenda(old, fresh, today),
                                       "liveAt": now_iso()})
         quota["used"] = quota.get("used", 0) + client.calls
         store.set_meta("quota_apisports", quota)
         store.set_meta("status_live", {"lastRun": now_iso(), "lastTs": now_ts, "calls": client.calls,
-                                       "games": len(fresh), "live": live, "note": note,
+                                       "games": len(fresh), "live": live, "new": new, "note": note,
                                        "plan": cfg.get("apisports", {}).get("plan", "free")})
-    return {"games": len(fresh), "live": live, "calls": client.calls, "note": note}
+    return {"games": len(fresh), "live": live, "new": new, "calls": client.calls, "note": note}

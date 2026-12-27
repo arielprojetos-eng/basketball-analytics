@@ -152,7 +152,7 @@ test("pré-jogo na projeção ao vivo", () => {
 });
 
 // ---------------------------------------------------------------- modelo v2
-import { shape, usable, isWomen, leagueInfo, leagueMean, leagueSd, projectV2, liveV2, pOver, V2, LIVE_WEIGHT_V2 } from "../public/js/stats.js";
+import { shape, usable, isWomen, leagueInfo, leagueMean, leagueSd, projectV2, projectV3, liveV2, pOver, V2, V3, LIVE_WEIGHT_V2 } from "../public/js/stats.js";
 
 const RA = [
   { pts: [22, 20, 25, 21], oppPts: [20, 19, 22, 24], ot: 0, oppOt: 0, home: true },
@@ -170,6 +170,20 @@ const close = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} != ${
 test("v2: parâmetros iguais ao Python", () => {
   assert.deepEqual(V2, { k_team: 4, k_comp: 3, k_sd: 40 });
   assert.deepEqual(LIVE_WEIGHT_V2, { 1: 0.1, 2: 0.2, 3: 0.3 });
+});
+
+test("v3: valores de referência iguais ao Python", () => {
+  assert.deepEqual(V3, { k_team: 6, k_comp: 6, k_sd: 40 });
+  const p = projectV3(RA, RB, "q2", LQ, LR);
+  close(p.mean, 41.40277777777778);
+  close(p.sd, 8.57524776219361);
+  close(p.pointsA, 20.73263888888889);
+  assert.deepEqual([p.nA, p.nB], [3, 2]);
+  const r = projectV3(RA, RB, "reg", LR, LR);
+  close(r.mean, 165.61111111111111);
+  close(r.pointsA + r.pointsB, r.mean);
+  close(projectV3([], [], "q1", LQ, LR).mean, leagueMean(LQ, V3.k_comp));
+  assert.equal(projectV3(RA, RB, "q2", { ...LQ, scaleV3: 1.9 }, LR).sd.toFixed(9), (2 * 8.57524776219361).toFixed(9));
 });
 
 test("v2: formatos de placar", () => {

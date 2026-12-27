@@ -34,12 +34,14 @@
     ],
     "plans": {
       "free": {
-        "_nota": "100 chamadas/dia. O agendador dispara a cada 10 min, mas o ao vivo só chama a API a cada 30 min (1 chamada; 2 de madrugada UTC), cerca de 60/dia; sobram 20 para as 4 coletas completas.",
+        "_nota": "100 chamadas/dia. O ao vivo reparte a cota pelo resto do dia (live_adaptive): uma varredura a cada 20 a 25 min, nunca menos de 12, e só quando há jogo em andamento. Sobram 14 para as 4 coletas completas (3 chamadas cada).",
         "daily_call_limit": 90,
         "per_run_call_limit": 25,
-        "live_min_interval_minutes": 30,
+        "days_ahead": 1,
+        "live_adaptive": true,
+        "live_min_interval_minutes": 12,
         "live_calls_per_run": 2,
-        "live_reserve": 20,
+        "live_reserve": 14,
         "odds_calls_per_run": 4,
         "odds_reserve": 12
       },
@@ -47,7 +49,8 @@
         "_nota": "Plano pago. Confira a cota diária do seu plano no painel da API-Sports e ajuste daily_call_limit. O limite real passa a ser a cota grátis de 20 mil gravações/dia do Firestore: por isso o retroativo anda no máximo backfill_days_per_run dias por coleta completa.",
         "daily_call_limit": 7000,
         "per_run_call_limit": 200,
-        "live_min_interval_minutes": 10,
+        "live_adaptive": true,
+        "live_min_interval_minutes": 5,
         "live_calls_per_run": 2,
         "live_reserve": 100,
         "odds_calls_per_run": 40,

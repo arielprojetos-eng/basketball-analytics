@@ -214,7 +214,7 @@ export function leagueInfo(priors, cid, cname, key) {
   return {
     n: c.n || 0, mean: c.mean ?? null, sd: c.sd ?? null, home: c.home ?? null,
     gmean: v.gmean?.[g]?.[key] ?? v.gmean?.m?.[key], pooled: v.pooled?.[key] ?? DEFAULT_SD[key],
-    msd: c.msd ?? v.msd?.[key] ?? null, scale: v.sdScale?.[key] ?? 1,
+    msd: c.msd ?? v.msd?.[key] ?? null, scale: v.sdScale?.[key] ?? 1, scaleV3: v.sdScaleV3?.[key] ?? null,
   };
 }
 
@@ -257,7 +257,36 @@ export function projectV2(rowsA, rowsB, key, L, params = {}, recency = false) {
   };
 }
 
-// Chance de Over em fração (0 a 1), para as funções v2.
+// Modelo v3 (em uso, espelho exato de project_v3 em collector/model.py). O desvio de cada equipe entra
+// inteiro, e quartos e tempos usam o desvio medido no jogo inteiro. Ver relatorio/04_modelo_v3.md.
+export const V3 = { k_team: 6, k_comp: 6, k_sd: 40 };
+
+// L: dados da liga no período. R: dados da liga no tempo regulamentar ("reg").
+export function projectV3(rowsA, rowsB, key, L, R, params = {}) {
+  const p = { ...V3, ...params };
+  const lm = leagueMean(L, p.k_comp), s = leagueSd(L, p.k_sd), kt = p.k_team;
+  const whole = key === "reg" || key === "total";
+  const baseKey = whole ? key : "reg";
+  const baseLm = whole ? lm : leagueMean(R, p.k_comp);
+  const ratio = whole ? 1 : lm / baseLm;
+  const side = (rows) => {
+    const use = rows.filter((e) => usable(e, baseKey)), n = use.length;
+    if (!n) return { n: 0, w: 0, off: 0, def: 0 };
+    const w = n / (n + kt), half = baseLm / 2;
+    const avg = (sd) => sum(use.map((e) => value(e, baseKey, sd))) / n - half;
+    return { n, w, off: w * avg("for") * ratio, def: w * avg("against") * ratio };
+  };
+  const A = side(rowsA), B = side(rowsB);
+  const ka = rowsA.filter((e) => usable(e, key)).length, kb = rowsB.filter((e) => usable(e, key)).length;
+  const v = s * s * (1 + 1 / ((L.n || 0) + p.k_comp) + 1 / (ka + kt) + 1 / (kb + kt));
+  const pointsA = lm / 2 + A.off + B.def, pointsB = lm / 2 + B.off + A.def;
+  return {
+    mean: pointsA + pointsB, sd: Math.sqrt(v) * (L.scaleV3 || L.scale || 1), league: lm, leagueSd: s,
+    nA: A.n, nB: B.n, shrinkA: A.w, shrinkB: B.w, pointsA, pointsB,
+  };
+}
+
+// Chance de Over em fração (0 a 1).
 export const pOver = (m, sd, line) => (sd ? 1 - normCdf((line - m) / sd) : null);
 
 // Projeção ao vivo v2. quarters: 4 x {a, b, sd}; played: [{a, b}] (1 a 3 quartos encerrados).
